@@ -45,6 +45,7 @@ export function CustomerProvider({ children }: { children: ReactNode }) {
 
 function authError(error: unknown) {
   const code = (error as { code?: string })?.code;
+  if (code === 'otp_expired' || code === 'invalid_otp') return 'Código inválido ou expirado. Confira os dígitos ou solicite outro.';
   if (code === 'invalid_credentials') return 'E-mail ou senha incorretos. Confira os dados e tente novamente.';
   if (code === 'email_not_confirmed') return 'Confirme seu e-mail antes de entrar. Confira também a pasta de spam.';
   if (code === 'user_already_exists') return 'Não foi possível criar a conta. Se já tiver cadastro, use Entrar.';
@@ -59,6 +60,9 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
   const lock = useRef(false);
   const mounted = useRef(true);
   const [mode, setMode] = useState<'login' | 'signup'>('login');
+  const [otp, setOtp] = useState(''); const [pendingEmail, setPendingEmail] = useState('');
+  const [resendAt, setResendAt] = useState(0); const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!pendingEmail) return; const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, [pendingEmail]);
   const [name, setName] = useState(''); const [email, setEmail] = useState('');
   const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState('');
   const [visible, setVisible] = useState(false); const [busy, setBusy] = useState(false);
@@ -70,23 +74,35 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
     element.showModal(); document.body.style.overflow = 'hidden';
     return () => { mounted.current = false; element.close(); document.body.style.overflow = overflow; previous?.focus(); };
   }, []);
-  function switchMode(next: 'login' | 'signup') { setMode(next); setPassword(''); setConfirm(''); setError(''); setNotice(''); }
+  function switchMode(next: 'login' | 'signup') { setMode(next); setPendingEmail(''); setOtp(''); setResendAt(0); setPassword(''); setConfirm(''); setError(''); setNotice(''); }
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!customerAuth || lock.current) return;
     setError(''); setNotice('');
-    if (mode === 'signup' && !name.trim()) { setError('Informe seu nome.'); return; }
-    if (mode === 'signup' && password !== confirm) { setError('As senhas não coincidem.'); return; }
+    if (!pendingEmail && mode === 'signup' && !name.trim()) { setError('Informe seu nome.'); return; }
+    if (!pendingEmail && mode === 'signup' && password !== confirm) { setError('As senhas não coincidem.'); return; }
     lock.current = true; setBusy(true);
     try {
-      const result = mode === 'login'
+      if (pendingEmail && !/^\d{6}$/.test(otp)) { setError('Informe os seis dígitos do código.'); return; }
+      const result = pendingEmail ? await customerAuth.auth.verifyOtp({ email: pendingEmail, token: otp, type: 'signup' }) : mode === 'login'
         ? await customerAuth.auth.signInWithPassword({ email: email.trim(), password })
-        : await customerAuth.auth.signUp({ email: email.trim(), password, options: { data: { full_name: name.trim() }, emailRedirectTo: window.location.origin + '/' } });
+        : await customerAuth.auth.signUp({ email: email.trim(), password, options: { data: { full_name: name.trim() } } });
       if (result.error) throw result.error;
       if (!mounted.current) return;
       setPassword(''); setConfirm('');
       if (result.data.session) onSuccess();
-      else setNotice('Confira seu e-mail para confirmar o cadastro e depois entre com sua senha. Se já tiver uma conta, use Entrar.');
+      else if (mode === 'signup' && !pendingEmail) { setPendingEmail(email.trim()); setOtp(''); setNow(Date.now()); setResendAt(Date.now() + 60000); }
+      else setError('Não foi possível confirmar a sessão. Tente entrar novamente.');
+    } catch (failure) { if (mounted.current) { const code = (failure as { code?: string })?.code; if (!pendingEmail && code === 'email_not_confirmed') { setPendingEmail(email.trim()); setOtp(''); setResendAt(0); setPassword(''); setConfirm(''); } setError(authError(failure)); } }
+    finally { lock.current = false; if (mounted.current) setBusy(false); }
+  }
+  async function resendCode() {
+    if (!customerAuth || !pendingEmail || lock.current || Date.now() < resendAt) return;
+    lock.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      const { error: failure } = await customerAuth.auth.resend({ type: 'signup', email: pendingEmail });
+      if (failure) throw failure;
+      if (mounted.current) { setNow(Date.now()); setResendAt(Date.now() + 60000); setNotice('Um novo código foi solicitado. Confira seu e-mail e a pasta de spam.'); }
     } catch (failure) { if (mounted.current) setError(authError(failure)); }
     finally { lock.current = false; if (mounted.current) setBusy(false); }
   }
@@ -94,20 +110,22 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
     <div className="customer-modal-body">
       <button type="button" className="icon-button customer-close" aria-label="Fechar acesso à conta" onClick={onClose}><X /></button>
       <span className="customer-mark"><UserRound size={28} /></span><p className="eyebrow">SEU ESPAÇO NA PARADIGMA</p>
-      <h2 id="customer-title">{mode === 'login' ? 'Bom ter você por aqui.' : 'Seu próximo capítulo.'}</h2>
-      <p className="muted">{mode === 'login' ? 'Entre na sua conta ou crie uma para começar.' : 'Crie sua conta e faça parte da nossa história.'}</p>
+      <h2 id="customer-title">{pendingEmail ? 'Confirme seu e-mail' : mode === 'login' ? 'Bom ter você por aqui.' : 'Seu próximo capítulo.'}</h2>
+      <p className="muted">{pendingEmail ? 'Digite o código de seis dígitos recebido por e-mail.' : mode === 'login' ? 'Entre na sua conta ou crie uma para começar.' : 'Crie sua conta e faça parte da nossa história.'}</p>
       <div className="customer-tabs" aria-label="Opções de acesso"><button type="button" aria-pressed={mode === 'login'} disabled={busy} onClick={() => switchMode('login')}>Entrar</button><button type="button" aria-pressed={mode === 'signup'} disabled={busy} onClick={() => switchMode('signup')}>Criar conta</button></div>
       {!customerAuth ? <p role="alert">O acesso está temporariamente indisponível. Tente novamente mais tarde.</p> : <form className="customer-form" onSubmit={submit}>
-        <fieldset disabled={busy || !!notice}>
+        <fieldset disabled={busy}>
+          {pendingEmail ? <><p className="muted">{pendingEmail}</p><label>Código de confirmação<input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} value={otp} onChange={e => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))} required /></label><button className="button" type="submit" disabled={otp.length !== 6}>{busy ? 'Aguarde…' : 'Confirmar minha conta'}</button><button type="button" className="text-link" disabled={now < resendAt} onClick={() => void resendCode()}>{now < resendAt ? `Reenviar em ${Math.ceil((resendAt - now) / 1000)}s` : 'Reenviar código'}</button></> : <>
           {mode === 'signup' && <label>Nome<input autoComplete="name" value={name} onChange={e => setName(e.target.value)} required maxLength={100} /></label>}
           <label>E-mail<input type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required maxLength={254} /></label>
           <label>Senha<input type={visible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={password} onChange={e => setPassword(e.target.value)} required minLength={mode === 'signup' ? 8 : undefined} maxLength={128} /></label>
           {mode === 'signup' && <><small className="muted">Use pelo menos 8 caracteres, combinando letras, números e símbolos.</small><label>Confirmar senha<input type={visible ? 'text' : 'password'} autoComplete="new-password" value={confirm} onChange={e => setConfirm(e.target.value)} required minLength={8} maxLength={128} /></label></>}
           <label className="customer-show-password"><input type="checkbox" checked={visible} onChange={e => setVisible(e.target.checked)} />Mostrar senha</label>
           <button className="button" type="submit">{busy ? 'Aguarde…' : mode === 'login' ? 'Entrar na minha conta' : 'Criar minha conta'}</button>
+          </>}
         </fieldset>
         {error && <p className="customer-error" role="alert">{error}</p>}
-        {notice && <div className="feedback" role="status"><p>{notice}</p><button type="button" className="text-link" onClick={() => switchMode('login')}>Voltar para entrar</button></div>}
+        {notice && <div className="feedback" role="status"><p>{notice}</p></div>}
       </form>}
     </div>
   </dialog>;
