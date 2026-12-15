@@ -58,6 +58,14 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
   const dialog = useRef<HTMLDialogElement>(null);
   const lock = useRef(false);
   const mounted = useRef(true);
+  const [byCode, setByCode] = useState(false);
+  const [token, setToken] = useState('');
+  const [wait, setWait] = useState(0);
+  useEffect(() => {
+    if (!wait) return;
+    const timer = window.setTimeout(() => setWait(wait - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [wait]);
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [name, setName] = useState(''); const [email, setEmail] = useState('');
   const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState('');
@@ -70,10 +78,41 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
     element.showModal(); document.body.style.overflow = 'hidden';
     return () => { mounted.current = false; element.close(); document.body.style.overflow = overflow; previous?.focus(); };
   }, []);
-  function switchMode(next: 'login' | 'signup') { setMode(next); setPassword(''); setConfirm(''); setError(''); setNotice(''); }
+  function switchMode(next: 'login' | 'signup') { setMode(next); setByCode(false); setToken(''); setVisible(false); setPassword(''); setConfirm(''); setError(''); setNotice(''); }
+  async function sendCode() {
+    if (!customerAuth || lock.current || wait) return;
+    lock.current = true; setBusy(true); setError('');
+    const address = email.trim();
+    try {
+      const result = mode === 'signup'
+        ? await customerAuth.auth.resend({ type: 'signup', email: address })
+        : await customerAuth.auth.signInWithOtp({ email: address, options: { shouldCreateUser: false } });
+      if (result.error) throw result.error;
+      if (mounted.current) {
+        setToken(''); setWait(60);
+        setNotice('Se houver uma conta para ' + address + ', confira o código no e-mail ou no spam.');
+      }
+    } catch (failure) { if (mounted.current) setError(authError(failure)); }
+    finally { lock.current = false; if (mounted.current) setBusy(false); }
+  }
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!customerAuth || lock.current) return;
+    if (notice) {
+      if (!/^[0-9]{6}$/.test(token)) { setError('Informe os seis dígitos.'); return; }
+      lock.current = true; setBusy(true); setError('');
+      try {
+        const result = await customerAuth.auth.verifyOtp({ email: email.trim(), token, type: 'email' });
+        if (result.error) throw result.error;
+        if (!result.data.session) throw new Error();
+        if (mounted.current) onSuccess();
+      } catch (failure) {
+        if (mounted.current) setError((failure as { code?: string })?.code === 'otp_expired'
+          ? 'Código inválido ou expirado. Confira o último e-mail ou peça outro código.' : authError(failure));
+      } finally { lock.current = false; if (mounted.current) setBusy(false); }
+      return;
+    }
+    if (byCode) return sendCode();
     setError(''); setNotice('');
     if (mode === 'signup' && !name.trim()) { setError('Informe seu nome.'); return; }
     if (mode === 'signup' && password !== confirm) { setError('As senhas não coincidem.'); return; }
@@ -86,7 +125,7 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
       if (!mounted.current) return;
       setPassword(''); setConfirm('');
       if (result.data.session) onSuccess();
-      else setNotice('Confira seu e-mail para confirmar o cadastro e depois entre com sua senha. Se já tiver uma conta, use Entrar.');
+      else { setWait(60); setNotice('Confira o código enviado para ' + email.trim() + '. Se já tiver conta, use Entrar.'); }
     } catch (failure) { if (mounted.current) setError(authError(failure)); }
     finally { lock.current = false; if (mounted.current) setBusy(false); }
   }
@@ -98,16 +137,27 @@ function AuthModal({ onClose, onSuccess, initialError }: { onClose: () => void; 
       <p className="muted">{mode === 'login' ? 'Entre na sua conta ou crie uma para começar.' : 'Crie sua conta e faça parte da nossa história.'}</p>
       <div className="customer-tabs" aria-label="Opções de acesso"><button type="button" aria-pressed={mode === 'login'} disabled={busy} onClick={() => switchMode('login')}>Entrar</button><button type="button" aria-pressed={mode === 'signup'} disabled={busy} onClick={() => switchMode('signup')}>Criar conta</button></div>
       {!customerAuth ? <p role="alert">O acesso está temporariamente indisponível. Tente novamente mais tarde.</p> : <form className="customer-form" onSubmit={submit}>
-        <fieldset disabled={busy || !!notice}>
+        <fieldset disabled={busy}>
+          {notice ? <>
+            <p role="status">{notice}</p>
+            <label>Código de seis dígitos<input autoFocus inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required value={token} onChange={e => setToken(e.target.value.replace(/\D/g, '').slice(0, 6))} /></label>
+            <button className="button" type="submit" disabled={token.length !== 6}>Confirmar código</button>
+            <button type="button" className="text-link" disabled={wait > 0} onClick={sendCode}>{wait ? 'Reenviar em ' + wait + ' s' : 'Reenviar código'}</button>
+            <button type="button" className="text-link" onClick={() => switchMode(mode)}>Voltar</button>
+          </> : <>
           {mode === 'signup' && <label>Nome<input autoComplete="name" value={name} onChange={e => setName(e.target.value)} required maxLength={100} /></label>}
           <label>E-mail<input type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required maxLength={254} /></label>
+          {byCode ? <button type="submit" className="button" disabled={wait > 0}>{wait ? 'Aguarde ' + wait + ' s' : 'Enviar código'}</button> : <>
           <label>Senha<input type={visible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={password} onChange={e => setPassword(e.target.value)} required minLength={mode === 'signup' ? 8 : undefined} maxLength={128} /></label>
           {mode === 'signup' && <><small className="muted">Use pelo menos 8 caracteres, combinando letras, números e símbolos.</small><label>Confirmar senha<input type={visible ? 'text' : 'password'} autoComplete="new-password" value={confirm} onChange={e => setConfirm(e.target.value)} required minLength={8} maxLength={128} /></label></>}
           <label className="customer-show-password"><input type="checkbox" checked={visible} onChange={e => setVisible(e.target.checked)} />Mostrar senha</label>
           <button className="button" type="submit">{busy ? 'Aguarde…' : mode === 'login' ? 'Entrar na minha conta' : 'Criar minha conta'}</button>
+          </>}
+          {mode === 'login' && <button type="button" className="text-link" onClick={() => { switchMode('login'); setByCode(!byCode); }}>{byCode ? 'Entrar com senha' : 'Entrar com código por e-mail'}</button>}
+          </>}
         </fieldset>
         {error && <p className="customer-error" role="alert">{error}</p>}
-        {notice && <div className="feedback" role="status"><p>{notice}</p><button type="button" className="text-link" onClick={() => switchMode('login')}>Voltar para entrar</button></div>}
+
       </form>}
     </div>
   </dialog>;
